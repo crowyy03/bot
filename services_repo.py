@@ -39,3 +39,14 @@ def create_service(name: str, duration_min: int, price: int | None) -> ServiceDT
         )
 
 
+def delete_service(service_id: int) -> bool:
+    """Удаляет услугу по id. Возвращает True, если удалена."""
+    with get_session() as session:
+        s = session.get(ServiceModel, service_id)
+        if not s:
+            return False
+        session.delete(s)
+        session.commit()
+        return True
+
+

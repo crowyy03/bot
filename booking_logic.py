@@ -142,20 +142,16 @@ def cancel_booking(booking_id: int) -> None:
 
 
 def list_bookings_for_date(d: date) -> List[Booking]:
-    hours = get_work_hours_for_date(d)
-    if hours is None:
-        # День помечен как выходной – записей не должно быть
-        return []
-    work_start, work_end = hours
-    start = combine(d, work_start)
-    end = combine(d, work_end)
+    """Все записи на календарный день (независимо от рабочих часов)."""
+    day_start = datetime(d.year, d.month, d.day, 0, 0, tzinfo=TZ)
+    day_end = day_start + timedelta(days=1)
     with get_session() as session:
         items = session.scalars(
             select(Booking)
             .where(
                 and_(
-                    Booking.start_dt >= start,
-                    Booking.start_dt < end,
+                    Booking.start_dt >= day_start,
+                    Booking.start_dt < day_end,
                 )
             )
             .order_by(Booking.start_dt.asc())

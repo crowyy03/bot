@@ -7,7 +7,6 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -28,9 +27,9 @@ from booking_logic import (
     list_bookings_for_date,
     list_future_bookings_for_client,
 )
-from models import init_db, Reminder, get_session, WorkingDay, ServiceModel, SettingsModel
+from models import init_db, Booking, Reminder, get_session, WorkingDay, ServiceModel, SettingsModel
 from time_utils import TZ, now_tz, total_duration_for_services, get_work_hours_for_date
-from services_repo import list_services, create_service
+from services_repo import list_services, create_service, delete_service
 
 bot = Bot(
     token=settings.bot_token,
@@ -63,6 +62,11 @@ class ScheduleEdit(StatesGroup):
     choosing_date = State()
     choosing_action = State()
     entering_hours = State()
+
+
+class ScheduleView(StatesGroup):
+    """Просмотр расписания на выбранную дату (мастер/админ)."""
+    choosing_date = State()
 
 
 class AdminInit(StatesGroup):
@@ -553,6 +557,43 @@ async def cancel_cb(call: CallbackQuery) -> None:
     await call.answer()
 
 
+@dp.callback_query(F.data.startswith("del_booking:"))
+async def del_booking_cb(call: CallbackQuery) -> None:
+    """Удаление записи мастером/админом (из просмотра расписания)."""
+    if not call.from_user or call.from_user.id not in {
+        settings.master_tg_id,
+        settings.admin_tg_id,
+    }:
+        await call.answer("Доступно только мастеру/админу.", show_alert=True)
+        return
+    booking_id = int(call.data.split(":", maxsplit=1)[1])
+    with get_session() as session:
+        b = session.get(Booking, booking_id)
+        if not b:
+            await call.answer("Запись не найдена", show_alert=True)
+            return
+    cancel_booking(booking_id)
+    await call.message.edit_text("✅ Запись удалена.")
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("del_svc:"))
+async def del_svc_cb(call: CallbackQuery) -> None:
+    """Удаление услуги мастером/админом из каталога."""
+    if not call.from_user or call.from_user.id not in {
+        settings.master_tg_id,
+        settings.admin_tg_id,
+    }:
+        await call.answer("Доступно только мастеру/админу.", show_alert=True)
+        return
+    service_id = int(call.data.split(":", maxsplit=1)[1])
+    if not delete_service(service_id):
+        await call.answer("Услуга не найдена", show_alert=True)
+        return
+    await call.message.edit_text("✅ Услуга удалена из каталога.")
+    await call.answer()
+
+
 @dp.callback_query(F.data == "new_booking")
 async def new_booking_from_card(call: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
@@ -617,6 +658,14 @@ async def go_back(call: CallbackQuery, state: FSMContext) -> None:
             f"Выберите время на {d.strftime('%d.%m')}:",
             reply_markup=times_keyboard(d, services),
         )
+    elif current == ScheduleView.choosing_date:
+        await state.clear()
+        await call.message.edit_text("Возврат в меню.")
+        await bot.send_message(
+            call.message.chat.id,
+            "📊 Главное меню ассистента. Выбери раздел:",
+            reply_markup=admin_main_menu_keyboard(),
+        )
     await call.answer()
 
 
@@ -679,26 +728,66 @@ async def schedule_tomorrow(message: Message) -> None:
 async def schedule_on_date(message: Message, state: FSMContext) -> None:
     if not is_admin_user(message):
         return
-    await state.set_state(MasterManualBooking.choosing_date)
+    await state.set_state(ScheduleView.choosing_date)
     await message.answer(
         "Выберите дату для просмотра расписания:",
         reply_markup=dates_keyboard(),
     )
 
 
-async def send_schedule_for_date(chat_id: int, d: date, prefix: str) -> None:
+async def send_schedule_for_date(
+    chat_id: int, d: date, prefix: str, with_delete_buttons: bool = False
+) -> None:
     bookings = list_bookings_for_date(d)
     if not bookings:
         await bot.send_message(chat_id, f"{prefix} ({d.strftime('%d.%m.%Y')}): записей нет.")
         return
     lines = [f"{prefix} ({d.strftime('%d.%m.%Y')})"]
     for b in bookings:
-        start_local = b.start_dt.astimezone(TZ)
-        end_local = b.end_dt.astimezone(TZ)
+        start_local = _ensure_tz_dt(b.start_dt).astimezone(TZ)
+        end_local = _ensure_tz_dt(b.end_dt).astimezone(TZ)
         lines.append(
             f"{start_local.strftime('%H:%M')}-{end_local.strftime('%H:%M')} — {b.client_name} ({format_services(b.services)})"
         )
-    await bot.send_message(chat_id, "\n".join(lines))
+    text = "\n".join(lines)
+    if with_delete_buttons:
+        rows: List[List[InlineKeyboardButton]] = []
+        for b in bookings:
+            start_local = _ensure_tz_dt(b.start_dt).astimezone(TZ)
+            end_local = _ensure_tz_dt(b.end_dt).astimezone(TZ)
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"🗑 Удалить: {b.client_name} {start_local.strftime('%H:%M')}-{end_local.strftime('%H:%M')}",
+                        callback_data=f"del_booking:{b.id}",
+                    )
+                ]
+            )
+        rows.extend(back_menu_buttons())
+        await bot.send_message(chat_id, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    else:
+        await bot.send_message(chat_id, text)
+
+
+def _ensure_tz_dt(dt) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=TZ)
+    return dt.astimezone(TZ)
+
+
+@dp.callback_query(ScheduleView.choosing_date, F.data.startswith("date:"))
+async def schedule_view_choose_date(call: CallbackQuery, state: FSMContext) -> None:
+    iso = call.data.split(":", maxsplit=1)[1]
+    d = date.fromisoformat(iso)
+    await state.clear()
+    prefix = d.strftime("%d.%m.%Y")
+    bookings = list_bookings_for_date(d)
+    if not bookings:
+        await call.message.edit_text(f"📅 Расписание на {prefix}: записей нет.")
+    else:
+        await call.message.edit_text(f"📅 Расписание на {prefix}:")
+        await send_schedule_for_date(call.message.chat.id, d, prefix, with_delete_buttons=True)
+    await call.answer()
 
 
 ### Мастер: ручное добавление записи
@@ -798,6 +887,23 @@ async def admin_init_hours(message: Message, state: FSMContext) -> None:
 ### Мастер: настройка услуг и цен
 
 
+def services_catalog_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура каталога услуг с кнопкой «Удалить» у каждой услуги."""
+    services = list_services()
+    rows: List[List[InlineKeyboardButton]] = []
+    for s in services:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🗑 Удалить: {s.name}",
+                    callback_data=f"del_svc:{s.id}",
+                )
+            ]
+        )
+    rows.extend(back_menu_buttons())
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @dp.message(F.text == "🧾 Услуги и цены")
 async def services_menu(message: Message, state: FSMContext) -> None:
     if not is_admin_user(message):
@@ -814,9 +920,13 @@ async def services_menu(message: Message, state: FSMContext) -> None:
             price = f"{s.price} ₽" if s.price else "без цены"
             lines.append(f"{s.id}. {s.name} — {price}, ⏱ {s.duration_min} мин")
         lines.append(
-            "\n✏️ Чтобы добавить новую услугу, отправь её название."
+            "\n✏️ Чтобы добавить новую услугу, отправь её название.\n"
+            "Удалить услугу можно кнопкой ниже."
         )
-        await message.answer("\n".join(lines))
+        await message.answer(
+            "\n".join(lines),
+            reply_markup=services_catalog_keyboard(),
+        )
     await state.set_state(ServiceSetup.entering_name)
 
 

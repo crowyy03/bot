@@ -93,25 +93,39 @@ def get_work_hours_for_date(d: date) -> Optional[tuple[time, time]]:
     return settings.work_start, settings.last_start
 
 
+def get_work_end_for_date(d: date) -> time:
+    """Конец рабочего дня для даты (из глобальных настроек; по дням не переопределяется)."""
+    with get_session() as session:
+        s = session.get(SettingsModel, 1)
+    if s:
+        return s.work_end
+    return settings.work_end
+
+
 def generate_slots_for_date(d: date, duration_min: int) -> List[TimeSlot]:
-    """Вернуть список возможных стартов по сетке 30 минут с учётом расписания мастера."""
+    """
+    Возвращает слоты по сетке 30 минут. Учитывает расписание мастера и не даёт
+    записываться так, чтобы окончание приёма было после закрытия (work_end).
+    """
     slots: List[TimeSlot] = []
     step = timedelta(minutes=30)
     duration = timedelta(minutes=duration_min)
 
     hours = get_work_hours_for_date(d)
     if hours is None:
-        # Выходной
         return []
     work_start, last_start = hours
+    work_end = get_work_end_for_date(d)
 
     start_dt = combine(d, work_start)
     last_start_dt = combine(d, last_start)
+    end_of_day_dt = combine(d, work_end)
 
     cur = start_dt
     while cur <= last_start_dt:
         end = cur + duration
-        slots.append(TimeSlot(start=cur, end=end))
+        if end <= end_of_day_dt:
+            slots.append(TimeSlot(start=cur, end=end))
         cur += step
     return slots
 
